@@ -1,0 +1,105 @@
+name: M1 iOS account-switch smoke (fork only)
+on:
+  push:
+    branches: [dot/m1-ios-account-switch-smoke-20261202]
+    paths: [.github/workflows/dot-m1-ios-account-switch-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  simulator:
+    if: github.repository == 'yxr-2025/rakazo'
+    runs-on: xcode-27
+    timeout-minutes: 70
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+      MAESTRO_CLI_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workspace
+      - name: Prepare unsigned simulator and isolated fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/m1-simulator-devices.json"
+          udid="$(node -e 'const {devices}=require(process.argv[1]);const keys=Object.keys(devices).filter(k=>k.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-")).reverse();const d=keys.flatMap(k=>devices[k]).find(x=>x.isAvailable&&x.name.startsWith("iPhone"));if(!d)throw Error("No available iPhone simulator");console.log(d.udid)' "$RUNNER_TEMP/m1-simulator-devices.json")"
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl boot "$udid"
+          brew list --versions postgresql@18 >/dev/null || brew install postgresql@18
+          pg="$(brew --prefix postgresql@18)/bin"
+          "$pg/initdb" --auth=trust -D "$RUNNER_TEMP/m1-ios-pg" > "$RUNNER_TEMP/m1-ios-pg-init.log"
+          "$pg/pg_ctl" -D "$RUNNER_TEMP/m1-ios-pg" -l "$RUNNER_TEMP/m1-ios-pg.log" -o "-h 127.0.0.1 -p 55432" -w start
+          echo "$pg" >> "$GITHUB_PATH"
+          echo "DATABASE_URL=postgresql://$(id -un)@127.0.0.1:55432/postgres" >> "$GITHUB_ENV"
+          export JAVA_HOME="$(/usr/libexec/java_home -v 17)"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          pkg="$RUNNER_TEMP/m1-maestro"
+          mkdir -p "$pkg"
+          curl -fSL --retry 2 https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.6.1/maestro.zip -o "$pkg/maestro.zip"
+          (cd "$pkg" && printf '%s  maestro.zip\n' 3440825f514f537c6a96bcf5de995780c2a4a7f83a43208fdc95d4f1fecfad3b | shasum -a 256 -c)
+          unzip -q "$pkg/maestro.zip" -d "$pkg"
+          echo "$pkg/maestro/bin" >> "$GITHUB_PATH"
+      - name: Build and install the unsigned Debug app
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @rakazo/mobile exec expo prebuild --platform ios --clean
+          cd apps/mobile/ios
+          workspace="$(find . -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          test -n "$workspace"
+          scheme="$(basename "$workspace" .xcworkspace)"
+          log="$RUNNER_TEMP/m1-ios-build.log"
+          if ! xcodebuild -workspace "$workspace" -scheme "$scheme" -configuration Debug -sdk iphonesimulator -destination "id=$SIM_UDID" -derivedDataPath "$RUNNER_TEMP/m1-ios-build" CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build > "$log" 2>&1; then
+            tail -n 120 "$log"
+            exit 1
+          fi
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          app="$(find "$RUNNER_TEMP/m1-ios-build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name '*.app' -print -quit)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = com.rakazo.app
+          xcrun simctl install "$SIM_UDID" "$app"
+      - name: Verify account A signs out and B opens in the same install
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cat > apps/mobile/e2e/ios-screenshots/flows/settings.yaml <<'FLOW'
+          appId: com.rakazo.app
+          name: M1 account switch, same install
+          ---
+          - runFlow:
+              file: ../subflows/sign-in.yaml
+              env:
+                RAKAZO_ACTIVE_EMAIL: ${RAKAZO_SCREENSHOT_EMAIL}
+          - openLink: "rakazo:///profile"
+          - extendedWaitUntil:
+              visible: ".*ios-screenshots@example[.]test.*"
+              timeout: 20000
+          - openLink: "rakazo:///account"
+          - extendedWaitUntil:
+              visible: "General"
+              timeout: 15000
+          - scrollUntilVisible:
+              element: "Sign out"
+              direction: DOWN
+              timeout: 15000
+          - tapOn: "Sign out"
+          - extendedWaitUntil:
+              visible: "Sign up for Rakazo|Sign in to Rakazo"
+              timeout: 20000
+          - runFlow:
+              file: ../subflows/sign-in.yaml
+              env:
+                RAKAZO_ACTIVE_EMAIL: ${RAKAZO_SCREENSHOT_EMPTY_EMAIL}
+          - openLink: "rakazo:///profile"
+          - extendedWaitUntil:
+              visible: ".*ios-screenshots-empty@example[.]test.*"
+              timeout: 20000
+          - assertNotVisible: ".*ios-screenshots@example[.]test.*"
+          FLOW
+          maestro --version
+          IOS_SCREENSHOT_OUT="$GITHUB_WORKSPACE/test-report/m1-ios-account-switch" pnpm ios:screenshots -- --section settings
